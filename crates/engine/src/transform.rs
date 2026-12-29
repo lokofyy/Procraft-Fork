@@ -183,7 +183,7 @@ impl Transform {
         self.now = next;
         // a moved box sitting on a line it snaps to shows that line while held
         self.snapped = match (handle, guides.snap) {
-            (Handle::Move, Some(_)) => lines_under(next.frame, guides.canvas, &self.snap_lines),
+            (Handle::Move | Handle::Corner(_) | Handle::Edge(_), Some(_)) if mode != TransformMode::Distort && mode != TransformMode::Warp => lines_under(next.frame, guides.canvas, &self.snap_lines),
             _ => [None; 2],
         };
         moved
@@ -455,8 +455,23 @@ impl Transform {
                 }
                 let target = corner + delta;
                 let m = if mode == TransformMode::Uniform {
-                    scale_about(anchor, projected_scale(target, corner, anchor))
+                    let mut s = projected_scale(target, corner, anchor);
+                    if let Some(reach) = guides.snap.filter(|_| level(f)) {
+                        // whichever side of the corner is nearer a line lands on it
+                        let x = snap_scale(anchor.x, corner.x, s, guides.canvas.x, &self.snap_lines.0, reach);
+                        let y = snap_scale(anchor.y, corner.y, s, guides.canvas.y, &self.snap_lines.1, reach);
+                        if let Some((snapped, _)) = x.into_iter().chain(y).min_by(|a, b| a.1.total_cmp(&b.1)) {
+                            s = snapped;
+                        }
+                    }
+                    scale_about(anchor, s)
                 } else {
+                    // each side of the corner snaps on its own
+                    let mut target = target;
+                    if let Some(reach) = guides.snap.filter(|_| level(f)) {
+                        target.x = snap_value(target.x, guides.canvas.x, &self.snap_lines.0, reach);
+                        target.y = snap_value(target.y, guides.canvas.y, &self.snap_lines.1, reach);
+                    }
                     // the target in the box's own axes, against the corner's
                     let basis = basis(f)?.inverse()?;
                     let (t, c) = (basis.apply(target - anchor), basis.apply(corner - anchor));
@@ -476,7 +491,18 @@ impl Transform {
                 }
                 let mid = at(f, k).lerp(at(f, k + 1), 0.5);
                 let anchor = at(f, k + 2).lerp(at(f, k + 3), 0.5);
-                let s = projected_scale(mid + delta, mid, anchor);
+                let mut s = projected_scale(mid + delta, mid, anchor);
+                if let Some(reach) = guides.snap.filter(|_| level(f)) {
+                    // the dragged side moves along x or along y
+                    let snapped = if (mid.x - anchor.x).abs() > (mid.y - anchor.y).abs() {
+                        snap_scale(anchor.x, mid.x, s, guides.canvas.x, &self.snap_lines.0, reach)
+                    } else {
+                        snap_scale(anchor.y, mid.y, s, guides.canvas.y, &self.snap_lines.1, reach)
+                    };
+                    if let Some((snapped, _)) = snapped {
+                        s = snapped;
+                    }
+                }
                 let m = if mode == TransformMode::Uniform {
                     scale_about(anchor, s)
                 } else if k % 2 == 0 {
@@ -572,6 +598,36 @@ fn snap_offset(frame: Quad, canvas: Vec2, others: &(Vec<f32>, Vec<f32>), reach: 
         best.unwrap_or(0.0)
     };
     Vec2::new(axis(frame.map(|p| p.x), canvas.x, &others.0), axis(frame.map(|p| p.y), canvas.y, &others.1))
+}
+
+/// Whether the box is unturned (or turned by quarter turns), so its sides can lie on lines.
+fn level(f: Quad) -> bool {
+    let [a, b, ..] = f;
+    (a.x - b.x).abs() < 0.01 || (a.y - b.y).abs() < 0.01
+}
+
+/// `v` on the nearest line within `reach`, else as it is.
+fn snap_value(v: f32, size: f32, others: &[f32], reach: f32) -> f32 {
+    [0.0, size / 2.0, size]
+        .iter()
+        .chain(others)
+        .copied()
+        .filter(|l| (l - v).abs() <= reach)
+        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+        .unwrap_or(v)
+}
+
+/// The scale near `s` that puts `point`, scaled about `anchor` (one axis), on a line within
+/// `reach`, with how far that moves it.
+fn snap_scale(anchor: f32, point: f32, s: f32, size: f32, others: &[f32], reach: f32) -> Option<(f32, f32)> {
+    let length = point - anchor;
+    if length.abs() < 1e-6 {
+        return None;
+    }
+    let now = anchor + length * s;
+    let line = snap_value(now, size, others, reach);
+    let snapped = (line - anchor) / length;
+    (line != now && snapped >= MIN_SCALE).then_some((snapped, (line - now).abs()))
 }
 
 /// The snapping lines (the canvas's edges and middle, then `others`) a box's edges or centre lie
